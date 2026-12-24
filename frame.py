@@ -23,19 +23,33 @@ recovery) both produce plausible wrong answers rather than crashes.
     stage 4   udl_load_vector, Model.assemble_loads
     stage 5   Model.solve -> Results
     stage 6   Results element recovery, internal_force_distribution
-    stage 7   shapes and plotting        (needs: .venv/bin/pip install matplotlib)
+    stage 7   deflected shapes; figures live in plotting.py
     stage 8   verification — but write these EARLY and run them constantly
 
 Target API once complete:
+
+    from frame import Model, Section
+    from plotting import plot_force_diagram
 
     section = Section(E=210e9, A=1e-2, I=8e-6)
     model   = Model(nodes=..., elements=..., sections=[section]*3, supports=...)
     results = model.solve()
     plot_force_diagram(results, which="M")
+
+This module is the solver, and imports numpy only. The project is three files:
+
+    frame.py      the solver        (numpy)
+    plotting.py   the figures       (matplotlib)
+    demo.py       the worked portal frame of THEORY.md §13, which checks itself
+                  against the tabulated values and draws the figures
+
+The dependency runs one way, frame <- plotting <- demo, so the numerical core
+runs and tests headless. Run the worked example with:
+
+    .venv/bin/python demo.py
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 import numpy as np
 
@@ -129,9 +143,6 @@ def hermite_shape_functions(xi, L):
     -------
     (4, ...) array — N1..N4 evaluated at each xi. Accepting an array of xi and
     returning all four at once keeps deflected_shape a one-liner.
-
-    You need these implicitly inside local_stiffness; here you need them
-    explicitly, to interpolate the displaced shape between nodes.
     """
     N1 = 1 - 3*xi**2 + 2*xi**3
     N2 = L * (xi - 2*xi**2 + xi**3)
@@ -156,6 +167,15 @@ def internal_force_distribution(s, w, L, n_samples=50):
     x, N, V, M : four (n_samples,) arrays. x runs 0 to L along the local axis.
     N is tension-positive; M is sagging-positive.
 
+    NOTE on the axial distributed load p. THEORY.md §9 writes the axial force as
+    N(x) = -s[0] - p*x, where p acts ALONG the member axis. This element carries
+    a transverse UDL only, so p = 0 throughout the implemented scope and the
+    term drops out: N is CONSTANT along the element, equal to -s[0]. That is
+    physically right — nothing acts along the axis to make it vary — and it is
+    why this function takes no p. Return N as a constant array anyway, so the
+    four return values share one shape and the plotting code needs no special
+    case. See §9 for what to add if you later want axial distributed loads.
+
     Kept as a free function because it is pure: given the end forces it needs
     nothing else from the model, so it can be tested on a hand-built s vector.
 
@@ -173,12 +193,13 @@ def internal_force_distribution(s, w, L, n_samples=50):
     exactly 0 at the free tip. If M grows toward the tip, that moment-arm sign
     is flipped. Also verify numerically that dM/dx == V.
     """
-    pass
+    x = np.linspace(0, L, n_samples)
+    N = -s[0] * np.ones_like(x)
+    V = s[1] + w * x
+    M = -s[2] + s[1]*x + (w*(x**2))/2
 
+    return x, N, V, M
 
-# =====================================================================
-# STAGE 2 — the element
-# =====================================================================
 
 @dataclass
 class Section:
@@ -187,11 +208,37 @@ class Section:
     Exists so that E, A and I travel together and can be shared by many
     elements without repeating three numbers per member. Give it a `name` when
     you have more than one section, so model dumps are readable.
+
+    `c` is the distance from the neutral axis to the extreme fibre — half the
+    depth for a symmetric section. Nothing in the SOLVER needs it: stiffness and
+    internal forces depend only on E, A and I. It is required to turn a bending
+    moment into a stress, because sigma = M*y/I needs to know how far the
+    material actually extends. Left at 0.0 the stress methods raise rather than
+    guess, since c cannot be inferred from A and I without assuming a shape.
+
+    `fy` is the yield stress, used only to report a utilisation. Optional.
     """
     E: float
     A: float
     I: float
+    c: float = 0.0
+    fy: float = 0.0
     name: str = ""
+
+    @property
+    def Z(self):
+        """Elastic section modulus I/c — bending stress is M/Z at the fibre."""
+        if self.c <= 0:
+            raise ValueError(
+                "Section.c (neutral axis to extreme fibre) is needed for "
+                "stresses; it defaults to 0.0 and cannot be inferred from A "
+                "and I without assuming a section shape")
+        return self.I / self.c
+
+    @property
+    def r(self):
+        """Radius of gyration sqrt(I/A) — the length scale in slenderness."""
+        return float(np.sqrt(self.I / self.A))
 
 
 @dataclass
@@ -325,12 +372,34 @@ class Element:
         (forces sum to zero, moments sum to zero about either end). Assert it
         for every element — cheap, and it catches a lot.
         """
-        pass
 
+        f_equiv = self.f_equiv_local()
+        d_local = self.T() @ d[self.dof_map]
+        s = self.k_local() @ d_local - f_equiv
 
-# =====================================================================
-# STAGE 3-5 — the model
-# =====================================================================
+        # What must balance is s PLUS the element load: s alone is short by
+        # exactly the applied load on any member carrying a UDL. Their sum is
+        # k_local @ d_local, and every column of k_local self-equilibrates, so
+        # the sum does too. The consistent load vector is statically equivalent
+        # to the real distributed load (same resultant force AND moment), which
+        # is what lets it be treated as two point actions here.
+        t = s + f_equiv
+        axial     = t[0] + t[3]
+        transv    = t[1] + t[4]
+        # Moments about node i: t[1] acts AT node i so has zero arm; only the
+        # far-end transverse force t[4] carries one, of length L.
+        moment    = t[2] + t[5] + self.L * t[4]
+
+        # Scale the tolerance to the forces involved. np.allclose(x, 0) is
+        # atol=1e-8 ABSOLUTE, which is far too tight for forces of order 1e4.
+        tol = 1e-9 * max(float(np.abs(t).max()), 1.0)
+        if (abs(axial) > tol or abs(transv) > tol
+                or abs(moment) > tol * max(self.L, 1.0)):
+            raise ValueError(
+                f"element {self.node_i}-{self.node_j} end forces do not "
+                f"self-equilibrate: sum Fx={axial:.3e}, sum Fy={transv:.3e}, "
+                f"sum Mz={moment:.3e} (tol {tol:.3e})")
+        return s
 
 @dataclass
 class Model:
@@ -353,9 +422,15 @@ class Model:
     elements: np.ndarray
     sections: list
     supports: np.ndarray
-    prescribed: Optional[np.ndarray] = None
-    nodal_loads: Optional[np.ndarray] = None
-    element_udl: Optional[np.ndarray] = None
+    # These three are optional to PASS but never optional to READ: __post_init__
+    # replaces a None with the right array of zeros, so the attribute is an
+    # ndarray for the whole life of the object. Declaring them Optional would
+    # describe the constructor rather than the attribute, and would force every
+    # reader — here and downstream — to narrow away a None that cannot occur.
+    # The ignore covers only the placeholder default.
+    prescribed: np.ndarray = None       # type: ignore[assignment]
+    nodal_loads: np.ndarray = None      # type: ignore[assignment]
+    element_udl: np.ndarray = None      # type: ignore[assignment]
 
     def __post_init__(self):
         """Fill in omitted load arrays with zeros, then validate every shape.
@@ -373,28 +448,55 @@ class Model:
         much later as a singular matrix or a nonsense diagram, and the distance
         between cause and symptom is what makes those expensive.
         """
-        pass
+        
+        M = len(self.elements)
+        N = self.n_nodes
+        if self.prescribed is None:
+            self.prescribed = np.zeros((N, 3), dtype=float)
+        if self.nodal_loads is None:
+            self.nodal_loads = np.zeros((N, 3), dtype=float)
+        if self.element_udl is None:
+            self.element_udl = np.zeros(M, dtype=float)
 
+        # Validations
+        if self.nodes.shape != (N, 2):
+            raise ValueError(f"nodes must be (N, 2), got {self.nodes.shape}")
+        if len(self.sections) != M:
+            raise ValueError(f"sections length must match elements, got {len(self.sections)} vs {M}")
+        for i,j in self.elements:
+            if not (0 <= i < N) or not (0 <= j < N):
+                raise ValueError(f"element node indices {i}, {j} out of range for {N} nodes")
+        if self.supports.shape != (N, 3):
+            raise ValueError(f"supports must be (N, 3), got {self.supports.shape}")
+        if self.prescribed.shape != (N, 3):
+            raise ValueError(f"prescribed must be (N, 3), got {self.prescribed.shape}")
+        if self.nodal_loads.shape != (N, 3):
+            raise ValueError(f"nodal_loads must be (N, 3), got {self.nodal_loads.shape}")
+        if self.element_udl.shape != (M,):
+            raise ValueError(f"element_udl must be (M,), got {self.element_udl.shape}")
+        
     @property
     def n_nodes(self):
         """Number of nodes, N."""
-        pass
+        return len(self.nodes)
 
     @property
     def n_dof(self):
         """Total global degrees of freedom, 3N."""
-        pass
+        return 3 * self.n_nodes
 
     def element(self, e):
         """Build the Element object for element index `e`.
 
         Looks up the two node indices, their coordinates, the section and the
         UDL, and returns an Element — whose __post_init__ computes L, c and s.
-
-        Cheap enough to call in a loop at this scale. If you later need the
-        speed, cache the list in __post_init__ instead of changing any callers.
         """
-        pass
+        node_i, node_j = self.elements[e]
+        xi, yi = self.nodes[node_i]
+        xj, yj = self.nodes[node_j]
+        section = self.sections[e]
+        w = float(self.element_udl[e])
+        return Element(node_i, node_j, xi, yi, xj, yj, section, w)
 
     def assemble_stiffness(self):
         """Assemble the global stiffness matrix.
@@ -407,19 +509,15 @@ class Model:
 
         Loop the elements; for each, take its k_global() and its dof_map and
         scatter-add the 6x6 into those rows and columns.
-
-        WATCH OUT — two things:
-          1. In numpy you need np.ix_ for the outer-product indexing. Plain
-             K[dofs, dofs] takes the six DIAGONAL entries, not the 6x6
-             submatrix. It does not raise; it silently builds the wrong matrix.
-          2. Use += , not = . Elements meeting at a shared node have dof_maps
-             that overlap in three entries, and that overlap is where stiffness
-             superposes at the joint. Assignment discards all but the last.
-
-        CHECK: K is symmetric. Do NOT apply boundary conditions here — K should
-        come out singular at this stage, which stage 8 verifies.
         """
-        pass
+        K = np.zeros((self.n_dof, self.n_dof), dtype=float)
+        for e in range(len(self.elements)):
+            elem = self.element(e)
+            dofs = elem.dof_map
+            K[np.ix_(dofs, dofs)] += elem.k_global()
+        if not np.allclose(K, K.T):
+            raise ValueError("assembled stiffness matrix is not symmetric")
+        return K
 
     def assemble_loads(self):
         """Assemble the global right-hand side.
@@ -438,7 +536,15 @@ class Model:
         CHECK: sum the Fx and Fy entries and compare against the total load you
         applied by hand. They must match.
         """
-        pass
+        f = np.zeros(self.n_dof, dtype=float)
+
+        f += self.nodal_loads.ravel()
+        for e in range(len(self.elements)):
+            elem = self.element(e)
+            dofs = elem.dof_map
+            f[dofs] += elem.f_equiv_global()
+        return f
+        
 
     def solve(self):
         """Apply boundary conditions, solve, and return a Results object.
@@ -472,12 +578,32 @@ class Model:
         -------
         Results
         """
-        pass
+        K = self.assemble_stiffness()
+        f = self.assemble_loads()
 
+        constrained_dofs = np.where(self.supports.ravel())[0]
+        free_dofs = np.setdiff1d(np.arange(self.n_dof), constrained_dofs)
 
-# =====================================================================
-# STAGE 6 — results
-# =====================================================================
+        K_ff = K[np.ix_(free_dofs, free_dofs)]
+        K_fc = K[np.ix_(free_dofs, constrained_dofs)]
+        f_f = f[free_dofs]
+        if self.prescribed is None:
+            raise ValueError("prescribed is None, but solve() needs it")
+        d_c = self.prescribed.ravel()[constrained_dofs]
+
+        # Solve for free displacements
+        d_f = np.linalg.solve(K_ff, f_f - K_fc @ d_c)
+
+        # Assemble full displacement vector
+        d = np.zeros(self.n_dof, dtype=float)
+        d[free_dofs] = d_f
+        d[constrained_dofs] = d_c
+
+        # Compute reactions
+        reactions = K @ d - f
+
+        return Results(model=self, d=d, reactions=reactions, K=K)
+
 
 @dataclass
 class Results:
@@ -505,7 +631,7 @@ class Results:
         A view for reading and printing. The inverse of the .ravel() flattening
         used during assembly.
         """
-        pass
+        return self.d.reshape((self.model.n_nodes, 3))
 
     def end_forces(self, e):
         """Local-axis end forces for element `e`.
@@ -513,7 +639,7 @@ class Results:
         Thin delegation to Element.end_forces, so callers never have to
         reconstruct the element themselves.
         """
-        pass
+        return self.model.element(e).end_forces(self.d)
 
     def internal_forces(self, e, n_samples=50):
         """Sampled x, N, V, M along element `e`.
@@ -521,7 +647,7 @@ class Results:
         Combines this element's end forces with its UDL and length and hands
         them to internal_force_distribution.
         """
-        pass
+        return internal_force_distribution(self.end_forces(e), self.model.element(e).w, self.model.element(e).L, n_samples)
 
     def deflected_shape(self, e, scale, n_samples=30):
         """Sample element `e`'s displaced centreline in GLOBAL coordinates.
@@ -537,12 +663,48 @@ class Results:
         straight lines between displaced nodes instead would throw away the
         rotational DOFs you just solved for, and looks wrong.
 
-        WATCH OUT: never apply `scale` to the rotations when evaluating the
-        Hermite interpolation. The rotations enter as true radians; the
-        magnification belongs only on the final plotted offset. Scaling theta
-        gives a shape that is subtly, convincingly wrong.
+        Three steps:
+
+          1. gather and rotate — d_local = T @ d[dof_map], the same two lines
+             that open end_forces. The Hermite functions are defined along the
+             member, so you need the displacements in LOCAL axes.
+
+          2. interpolate along the element, still in local axes:
+               axial       u(xi) linear between the two end values
+               transverse  v(xi) from hermite_shape_functions, combined with
+                           the four bending DOFs in the order the shape
+                           functions expect: [v1, th1, v2, th2] = indices
+                           1, 2, 4, 5.
+
+          3. map each sampled point back to global. Each coordinate is a sum of
+             THREE things: the start node's position; a walk of xi*L along the
+             UNDEFORMED member direction (c, s); and the local displacement
+             (u, v) rotated into global axes and multiplied by `scale`.
+
+        The rotation in step 3 is local -> global, which is the INVERSE of what
+        T does. Since T's 2x2 block is [[c, s], [-s, c]], its inverse is the
+        transpose [[c, -s], [s, c]] — so the global components of a local
+        (u, v) are (c*u - s*v) and (s*u + c*v). If the signs look backwards
+        relative to T, that is why.
+
+        On `scale`: apply it ONCE, to the final (u, v) offset, not to d_local.
+        Because v(xi) is linear in d_local, scaling every entry of d_local
+        (rotations included) would in fact give an identical answer — the two
+        are equivalent. The real bug is scaling INCONSISTENTLY: magnifying the
+        translations v1, v2 while leaving th1, th2 at true radians produces a
+        shape that is not a magnification of anything (about 60% off in a
+        cantilever test). Applying scale once at the end makes that mistake
+        impossible.
         """
-        pass
+
+        parametric_xi = np.linspace(0, 1, n_samples)
+        elem = self.model.element(e)
+        d_local = elem.T() @ self.d[elem.dof_map]
+        u = (1 - parametric_xi) * d_local[0] + parametric_xi * d_local[3]
+        v = hermite_shape_functions(parametric_xi, elem.L).T @ d_local[[1, 2, 4, 5]]
+        X = elem.xi + parametric_xi * elem.L * elem.c + scale * (elem.c * u - elem.s * v)
+        Y = elem.yi + parametric_xi * elem.L * elem.s + scale * (elem.s * u + elem.c * v)
+        return X, Y
 
     def auto_scale(self, target_fraction=0.08):
         """Choose a displacement magnification for plotting.
@@ -555,63 +717,140 @@ class Results:
         rather than hardcoding it, and always annotate the figure with the value
         used, or the plot is misleading.
         """
-        pass
+        diag = np.ptp(self.model.nodes, axis=0)
+        extent = np.hypot(*diag)
+        max_disp = np.max(np.abs(self.nodal_displacements()[:, :2]))
+        if max_disp == 0:
+            return 1.0
+        return target_fraction * extent / max_disp
+
+    def stress_field(self, e, n_x=80, n_y=25):
+        """Direct stress over element `e`'s depth and length.
+
+        Combines the two actions the element carries, at every point of the
+        cross-section:
+
+            sigma(x, y) = N/A  -  M(x) * y / I
+
+        y is measured from the neutral axis along local +y_bar, so y = +c is the
+        top fibre and y = -c the bottom. The MINUS on the bending term is not
+        cosmetic: sagging-positive M puts the bottom fibre in tension, and at
+        y < 0 the term -M*y/I is then positive. Check it on a cantilever with a
+        tip load — at the root M = -PL (hogging) and the TOP fibre must come out
+        in tension.
+
+        Shear stress is not included. This is the direct stress that governs a
+        slender member; Euler-Bernoulli neglects shear deformation (§1), so the
+        theory has no shear stress distribution to offer in the first place.
+
+        Returns
+        -------
+        x     : (n_x,)        station along the member, 0 to L
+        y     : (n_y,)        through-depth position, -c to +c
+        sigma : (n_y, n_x)    the field, indexed [depth, station]
+
+        Sign convention is tension-positive throughout, matching N.
+        """
+        sec = self.model.element(e).section
+        c = sec.c
+        if c <= 0:
+            raise ValueError(
+                f"element {e}: Section.c must be set to compute stresses "
+                f"(got {c}); see Section.Z")
+        x, N, _V, M = self.internal_forces(e, n_x)
+        y = np.linspace(-c, c, n_y)
+        return x, y, N[None, :] / sec.A - M[None, :] * y[:, None] / sec.I
+
+    def extreme_fibre_stress(self, e, n_x=200):
+        """Stress at the top and bottom fibres along element `e`.
+
+        The governing stresses live at y = +/-c, so this is what a strength
+        check actually needs; stress_field is for looking at the distribution.
+
+        Returns
+        -------
+        x, sigma_top, sigma_bottom : three (n_x,) arrays, tension positive.
+        """
+        sec = self.model.element(e).section
+        x, N, _V, M = self.internal_forces(e, n_x)
+        return x, N / sec.A - M / sec.Z, N / sec.A + M / sec.Z
+
+    def peak_stress(self, e):
+        """(value, x, fibre) of the largest-magnitude direct stress in `e`.
+
+        `fibre` is "top" or "bottom". Signed value, so its sign says whether the
+        worst point is in tension or compression.
+        """
+        x, top, bot = self.extreme_fibre_stress(e)
+        k_t, k_b = int(np.argmax(np.abs(top))), int(np.argmax(np.abs(bot)))
+        if abs(top[k_t]) >= abs(bot[k_b]):
+            return float(top[k_t]), float(x[k_t]), "top"
+        return float(bot[k_b]), float(x[k_b]), "bottom"
 
 
-# =====================================================================
-# STAGE 7 — plotting
-#
-# Free functions, not methods on Results, so that matplotlib stays out of
-# the solver's import path and the numerical core can run headless.
-#   matplotlib is NOT yet in your .venv:  .venv/bin/pip install matplotlib
-# =====================================================================
+def buckling_check(results, k_factor=1.0):
+    """Euler buckling screen for every element carrying compression.
 
-def plot_model(model, ax=None):
-    """Draw the undeformed structure: members, nodes, supports, applied loads.
+    For each element the axial force N is constant (§9, p = 0), so a member is
+    either wholly in tension or wholly in compression. Compressed members are
+    checked against the Euler critical load
 
-    Theory: THEORY.md §11.
+        P_cr = pi^2 * E * I / (k * L)^2
 
-    Worth building FIRST, before any results plotting — it is how you catch
-    input errors (a mistyped coordinate, a support on the wrong node) before
-    they turn into confusing numbers.
-
-    WATCH OUT: call ax.set_aspect('equal'). On a default axis a frame is
-    stretched and every subsequent plot misleads you.
-    """
-    pass
-
-
-def plot_deflected(results, scale=None, ax=None):
-    """Overlay the deflected shape on the undeformed geometry.
-
-    Theory: THEORY.md §11.
-
-    Undeformed geometry as a light dashed line underneath, deflected shape from
-    results.deflected_shape() on top. Default `scale` to results.auto_scale()
-    and annotate the value actually used on the figure.
-    """
-    pass
-
-
-def plot_force_diagram(results, which="M", ax=None):
-    """Plot an N, V or M diagram along every member.
-
-    Theory: THEORY.md §11.
+    and reported as a utilisation P / P_cr, alongside the slenderness ratio
+    lambda = k*L / r with r = sqrt(I/A).
 
     Parameters
     ----------
-    which : "N", "V" or "M".
+    k_factor : effective length factor. 1.0 is pinned-pinned; 0.5 fixed-fixed;
+               0.7 fixed-pinned; 2.0 a free-ended cantilever column.
 
-    For each element, sample the chosen quantity along the member and plot it as
-    an offset PERPENDICULAR to the member axis, filling between the member line
-    and the curve. §11 gives the unit normal.
+    Returns
+    -------
+    list of dicts, one per element, ordered by decreasing utilisation. Elements
+    in tension are included with utilisation 0.0 and P_cr None, because "this
+    member is in tension" is a useful thing to see in the same table.
 
-    WATCH OUT: use ONE diagram scale across all members of a figure, derived
-    from the global maximum of |value|, or members are not comparable to each
-    other and the picture lies about which member is worst.
+    WHAT THIS IS NOT
+    ----------------
+    This is a screening check, not a stability analysis, and it is wrong in two
+    directions you should know about.
 
-    Annotate peak and end values. For moments, decide whether you are plotting
-    on the tension side (civil convention) or positive-up (mechanical), and
-    label which — either is fine, silently mixing them is not.
+    1. `k_factor` is ASSUMED, not derived. In a real frame the effective length
+       of a member depends on the rotational stiffness the rest of the frame
+       offers at each end, and on whether the frame can sway. A rigidly jointed
+       sway frame can have k well above 1.0 — assuming 1.0 there is
+       unconservative. Getting k honestly means a sway/non-sway assessment, or
+       the eigenvalue analysis in point 2.
+
+    2. Euler is elastic and assumes a perfectly straight member. Real members
+       have imperfections and yield: below a critical slenderness (around
+       lambda = 90-100 for structural steel) a member squashes or yields before
+       it buckles, and P_cr becomes meaningless — it will report an enormous,
+       useless capacity for a short stocky member. `squash_ratio` is reported
+       when Section.fy is set, so you can see which failure mode is nearer.
+
+    The rigorous version is the eigenproblem (K + lambda*K_g) phi = 0 of §14,
+    which finds the buckling load and mode of the whole frame at once and needs
+    no assumed effective length. That needs a geometric stiffness matrix, which
+    this implementation does not have.
     """
-    pass
+    m = results.model
+    rows = []
+    for e in range(len(m.elements)):
+        el = m.element(e)
+        sec = el.section
+        N = float(results.internal_forces(e, 2)[1][0])       # constant along e
+        L_eff = k_factor * el.L
+        row = {"element": e, "N": N, "L": el.L, "L_eff": L_eff,
+               "slenderness": L_eff / sec.r, "P_cr": None,
+               "utilisation": 0.0, "squash_ratio": None, "state": "tension"}
+        if N < 0:
+            P = -N
+            P_cr = np.pi ** 2 * sec.E * sec.I / L_eff ** 2
+            row.update(state="compression", P_cr=float(P_cr),
+                       utilisation=float(P / P_cr))
+            if sec.fy > 0:
+                row["squash_ratio"] = float(P / (sec.fy * sec.A))
+        rows.append(row)
+    return sorted(rows, key=lambda r: -r["utilisation"])

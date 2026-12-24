@@ -511,6 +511,29 @@ M(x̄) = −s[2] + s[1]·x̄ + w·x̄²/2          (sagging positive)
 For a general `w(x̄)` the last term is `∫₀^x̄ w(ζ)(x̄ − ζ) dζ`; for uniform `w` that is
 `w x̄²/2`.
 
+### A note on `p` — outside the implemented scope
+
+`p` is the **axial** distributed load, force per unit length acting *along* `x̄`, the
+companion to the transverse `w`. Its sources are the axial component of self-weight in a
+column, skin friction down a pile, or centrifugal load on a rotating member.
+
+**The scope implemented here sets `p = 0` everywhere.** The element carries a transverse
+UDL only, so `N(x̄) = −s[0]` is *constant* along the element — correct, since nothing is
+applied along the axis to make it vary. Equivalently `s[3] = −s[0]`, which is a cheap
+per-element equilibrium assertion. Every benchmark in §13 has `p = 0`.
+
+To add axial distributed loads later, four things change:
+
+1. an `axial_load_vector(p, L)` returning `p·[L/2, 0, 0, L/2, 0, 0]` (§7);
+2. a `p` field on the element, alongside `w`;
+3. the element's equivalent load vector becomes the sum of the transverse and axial ones;
+4. `internal_force_distribution` takes `p` and the `−p·x̄` term above becomes live.
+
+Nothing in the stiffness matrix, the transformation or the assembly is affected. The check
+is a vertical cantilever column under self-weight `q = ρAg`: with `p = −q`, the axial force
+must run linearly from `−qH` at the base (compression, equal to the total weight) to
+exactly zero at the free top.
+
 ### Verifying the signs
 
 These have been checked numerically against closed-form solutions:
